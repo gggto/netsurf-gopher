@@ -59,6 +59,7 @@
 #include "content/fetch.h"
 #include "content/fetchers.h"
 #include "content/fetchers/curl.h"
+#include "content/gopher.h"
 #include "content/urldb.h"
 
 /**
@@ -267,6 +268,7 @@ struct curl_fetch_info {
 	uint64_t last_progress_update;	/**< Time of last progress update */
 	int cert_depth; /**< deepest certificate in use */
 	struct cert_info cert_data[MAX_CERT_DEPTH]; /**< HTTPS certificate data */
+	struct gopher_state *gopher;	/**< gopher-specific state */
 };
 
 /** curl handle cache entry */
@@ -452,6 +454,7 @@ static struct curl_fetch_info *fetch_alloc(void)
 	fetch->last_progress_update = 0;
 	fetch->postdata = NULL;
 	fetch->curl_postdata = NULL;
+	fetch->gopher = NULL;
 
 	/* Clear certificate chain data */
 	memset(fetch->cert_data, 0, sizeof(fetch->cert_data));
@@ -566,6 +569,33 @@ failed:
 	curl_slist_free_all(fetch->headers);
 	free(fetch);
 	return NULL;
+}
+
+
+static void fetch_curl_free(void *vf);
+static void * fetch_curl_setup_gopher(struct fetch *parent_fetch, nsurl *url,
+		 bool only_2xx, bool downgrade_tls, const char *post_urlenc,
+		 const struct fetch_multipart_data *post_multipart,
+		 const char **headers)
+{
+	struct curl_fetch_info *f;
+
+	f = fetch_curl_setup(parent_fetch, url, only_2xx, downgrade_tls,
+		post_urlenc, post_multipart, headers);
+
+	f->gopher = gopher_state_create(f->url, f->fetch_handle);
+	if (f->gopher == NULL) {
+		fetch_curl_free(f);
+		return NULL;
+	}
+
+	f->http_code = gopher_get_http_code(f->gopher, NULL, 0);
+	if (f->http_code) {
+		fetch_set_http_code(f->fetch_handle, f->http_code);
+		NSLOG(netsurf, DEBUG, "fetch %p, gopher error for '%s'", f, nsurl_access(url));
+	}
+
+	return f;
 }
 
 
@@ -1470,6 +1500,19 @@ static void fetch_curl_free(void *vf)
 
 
 /**
+ * Free a gopher fetch structure and associated resources.
+ */
+
+static void fetch_curl_free_gopher(void *vf)
+{
+	struct curl_fetch_info *f = (struct curl_fetch_info *)vf;
+
+	gopher_state_free(f->gopher);
+	fetch_curl_free(vf);
+}
+
+
+/**
  * Find the status code and content type and inform the caller.
  *
  * Return true if the fetch is being aborted.
@@ -1558,6 +1601,9 @@ static void fetch_curl_done(CURL *curl_handle, CURLcode result)
 	if ((abort_fetch == false) &&
 	    (result == CURLE_OK ||
 	     ((result == CURLE_WRITE_ERROR) && (f->stopped == false)))) {
+		/* handle incoming gopher data */
+		if (f->gopher)
+			gopher_fetch_data(f->gopher, NULL, 0);
 		/* fetch completed normally or the server fed us a junk gzip
 		 * stream (usually in the form of garbage at the end of the
 		 * stream). Curl will have fed us all but the last chunk of
@@ -1806,6 +1852,12 @@ static size_t fetch_curl_data(char *data, size_t size, size_t nmemb, void *_f)
 	CURLcode code;
 	fetch_msg msg;
 
+	/* gopher data receives special treatment */
+	if (!f->http_code && f->gopher) {
+		f->http_code = gopher_get_http_code(f->gopher, data, size * nmemb);
+		fetch_set_http_code(f->fetch_handle, f->http_code);
+	}
+
 	/* ensure we only have to get this information once */
 	if (!f->http_code) {
 		code = curl_easy_getinfo(f->curl_handle, CURLINFO_HTTP_CODE,
@@ -1825,6 +1877,12 @@ static size_t fetch_curl_data(char *data, size_t size, size_t nmemb, void *_f)
 	if (f->abort || (!f->had_headers && fetch_curl_process_headers(f))) {
 		f->stopped = true;
 		return 0;
+	}
+
+	/* gopher data receives special treatment */
+	/* TODO: strip the last line of text file when single dot. */
+	if (f->gopher && gopher_need_generate(f->gopher->type)) {
+		return gopher_fetch_data(f->gopher, data, size * nmemb);
 	}
 
 	/* send data to the caller */
@@ -1964,6 +2022,16 @@ nserror fetch_curl_register(void)
 		.free = fetch_curl_free,
 		.poll = fetch_curl_poll,
 		.fdset = fetch_curl_fdset,
+		.finalise = fetch_curl_finalise
+	};
+	const struct fetcher_operation_table gopher_fetcher_ops = {
+		.initialise = fetch_curl_initialise,
+		.acceptable = fetch_curl_can_fetch,
+		.setup = fetch_curl_setup_gopher,
+		.start = fetch_curl_start,
+		.abort = fetch_curl_abort,
+		.free = fetch_curl_free_gopher,
+		.poll = fetch_curl_poll,
 		.finalise = fetch_curl_finalise
 	};
 
@@ -2106,18 +2174,23 @@ nserror fetch_curl_register(void)
 	}
 
 	for (i = 0; data->protocols[i]; i++) {
+		const struct fetcher_operation_table *ops = &fetcher_ops;
 		if (strcmp(data->protocols[i], "http") == 0) {
 			scheme = lwc_string_ref(corestring_lwc_http);
 
 		} else if (strcmp(data->protocols[i], "https") == 0) {
 			scheme = lwc_string_ref(corestring_lwc_https);
 
+		} else if (strcmp(data->protocols[i], "gopher") == 0) {
+			scheme = lwc_string_ref(corestring_lwc_gopher);
+			ops = &gopher_fetcher_ops;
+
 		} else {
 			/* Ignore non-http(s) protocols */
 			continue;
 		}
 
-		if (fetcher_add(scheme, &fetcher_ops) != NSERROR_OK) {
+		if (fetcher_add(scheme, ops) != NSERROR_OK) {
 			NSLOG(netsurf, INFO,
 			      "Unable to register cURL fetcher for %s",
 			      data->protocols[i]);
